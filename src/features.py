@@ -1,4 +1,9 @@
-"""Feature engineering, multimodal and text-only preprocessors, and modern safety rules."""
+"""Shared feature engineering and preprocessing utilities for Fake Job Posting Detection.
+
+All custom transformers inherit from scikit-learn's BaseEstimator/TransformerMixin and
+implement ``get_feature_names_out`` so pipelines serialize cleanly with joblib and
+support exact local feature attribution.
+"""
 
 from __future__ import annotations
 
@@ -8,8 +13,9 @@ from typing import Iterable
 import numpy as np
 import pandas as pd
 from sklearn.base import BaseEstimator, TransformerMixin
+from sklearn.compose import ColumnTransformer
 from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.pipeline import FeatureUnion, Pipeline
+from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 TEXT_COLUMNS = ["title", "company_profile", "description", "requirements", "benefits"]
@@ -36,6 +42,7 @@ OPTIONAL_PRESENCE_COLUMNS = [
     "function",
 ]
 
+# Regex patterns that match both EMSCAD anonymized placeholders and real-world postings.
 EMSCAD_EMAIL_RE = re.compile(r"#EMAIL_[a-f0-9]+#", re.IGNORECASE)
 EMSCAD_PHONE_RE = re.compile(r"#PHONE_[a-f0-9]+#", re.IGNORECASE)
 EMSCAD_URL_RE = re.compile(r"#URL_[a-f0-9]+#", re.IGNORECASE)
@@ -47,25 +54,14 @@ REAL_PHONE_RE = re.compile(
 )
 HTML_TAG_RE = re.compile(r"<[^>]+>")
 MONEY_RE = re.compile(
-    r"(?:[$£€]\s?\d|\b\d[\d,]*(?:\.\d+)?\s*(?:usd|cad|eur|gbp|inr|aud|per\s+(?:hour|hr|week|wk|day|month)|/hr|/wk|/day)\b)",
+    r"(?:[$£€]\s?\d|\b\d[\d,]*(?:\.\d+)?\s*(?:usd|eur|gbp|per\s+(?:hour|hr|week|wk|day|month)|/hr|/wk)\b)",
     re.IGNORECASE,
 )
 CAPS_WORD_RE = re.compile(r"\b[A-Z]{3,}\b")
 ALPHA_WORD_RE = re.compile(r"\b[A-Za-z]{3,}\b")
-REPLY_APPLY_RE = re.compile(
-    r"\b(?:reply\s+[\"']?(?:yes|interested|info|hi|hello)|text\s+[\"']?(?:yes|interested)|dm\s+(?:me|us)\s+(?:for|now)|comment\s+interested)\b",
-    re.IGNORECASE,
-)
-SHORT_HOURS_RE = re.compile(
-    r"\b(?:\d+\s*[-–to]+\s*\d+\s*(?:hours?|hrs?)\s*(?:per\s*day|a\s*day|daily)|30\s*min(?:ute)?s?\s*(?:a|per)\s*day|time\s+freedom|(?:can\s+be\s+)?done\s+at\s+home\s+anytime|work\s+anytime\s+anywhere)\b",
-    re.IGNORECASE,
-)
-DAILY_PAY_RE = re.compile(
-    r"\b(?:[$£€]?\s?\d{2,4}\s*[-–to]+\s*[$£€]?\s?\d{2,4}\s*(?:usd|cad|eur|gbp|inr|aud)?\s*(?:extra\s+)?(?:per\s*day|a\s*day|/day|daily)|earn\s+[$£€]?\s?\d{2,4}\s*(?:extra\s+)?(?:per\s*day|a\s*day|daily))\b",
-    re.IGNORECASE,
-)
 WHITESPACE_RE = re.compile(r"\s+")
 
+# Canonical tokens used inside TF-IDF so real-world contact details match EMSCAD placeholders.
 TOKEN_MAP_DISPLAY = {
     "emailtoken": "[Email contact]",
     "phonetoken": "[Phone number]",
@@ -74,6 +70,7 @@ TOKEN_MAP_DISPLAY = {
 
 
 def extract_country(location_series: pd.Series) -> pd.Series:
+    """Extract the 2-letter country prefix from EMSCAD location strings ('US, NY, New York')."""
     values = location_series.fillna("").astype(str).str.strip()
     country = values.str.split(",", n=1).str[0].str.strip().str.upper()
     country = country.where(country.str.len() > 0, "UNKNOWN")
@@ -87,6 +84,7 @@ def _safe_series(df: pd.DataFrame, col: str) -> pd.Series:
 
 
 def normalize_text(text: str) -> str:
+    """Clean HTML, unify EMSCAD placeholders and real contact info into canonical tokens."""
     if not isinstance(text, str):
         return ""
     cleaned = HTML_TAG_RE.sub(" ", text)
@@ -101,6 +99,7 @@ def normalize_text(text: str) -> str:
 
 
 def build_group_keys(df: pd.DataFrame) -> pd.Series:
+    """Return normalized (title + description) keys for leak-free group splitting."""
     title = _safe_series(df, "title").str.lower().str.strip()
     desc = _safe_series(df, "description").str.lower().str.strip()
     title = title.str.replace(WHITESPACE_RE, " ", regex=True)
@@ -109,6 +108,7 @@ def build_group_keys(df: pd.DataFrame) -> pd.Series:
 
 
 def ensure_input_frame(df: pd.DataFrame) -> pd.DataFrame:
+    """Ensure all expected raw columns exist with clean types."""
     out = df.copy()
     for col in TEXT_COLUMNS + ["salary_range", "department", "location"] + [
         c for c in CATEGORICAL_COLUMNS if c != "country"
@@ -133,7 +133,9 @@ def ensure_input_frame(df: pd.DataFrame) -> pd.DataFrame:
 
 
 class TextCombiner(BaseEstimator, TransformerMixin):
-    def __init__(self, columns: Iterable[str] | None = None, weight_title: int = 1):
+    """Combine normalized text fields into a single document per posting."""
+
+    def __init__(self, columns: Iterable[str] | None = None, weight_title: int = 2):
         self.columns = tuple(columns) if columns is not None else tuple(TEXT_COLUMNS)
         self.weight_title = weight_title
 
@@ -156,6 +158,8 @@ class TextCombiner(BaseEstimator, TransformerMixin):
 
 
 class SingleTextNormalizer(BaseEstimator, TransformerMixin):
+    """Normalize a single text column for field-specific TF-IDF vectorization."""
+
     def __init__(self, column: str):
         self.column = column
 
@@ -167,106 +171,8 @@ class SingleTextNormalizer(BaseEstimator, TransformerMixin):
         return _safe_series(df, self.column).map(normalize_text).to_numpy()
 
 
-class TextStyleExtractor(BaseEstimator, TransformerMixin):
-    """Pure text-style features independent of web-portal metadata fields."""
-
-    FEATURE_NAMES: list[str] = [
-        "log_exclamation_count",
-        "upper_word_ratio",
-        "digit_ratio",
-        "punct_ratio",
-        "lexical_diversity",
-        "avg_word_len",
-        "log_money_mentions",
-        "log_email_mentions",
-        "log_phone_mentions",
-        "log_url_mentions",
-        "has_reply_apply_cue",
-        "has_short_hours_cue",
-        "has_daily_pay_cue",
-    ]
-
-    def fit(self, X: pd.DataFrame, y=None):
-        return self
-
-    def get_feature_names_out(self, input_features=None) -> np.ndarray:
-        return np.array(self.FEATURE_NAMES, dtype=object)
-
-    def transform(self, X: pd.DataFrame) -> np.ndarray:
-        df = ensure_input_frame(X)
-        n = len(df)
-        raw_all = (
-            _safe_series(df, "title")
-            + " "
-            + _safe_series(df, "company_profile")
-            + " "
-            + _safe_series(df, "description")
-            + " "
-            + _safe_series(df, "requirements")
-            + " "
-            + _safe_series(df, "benefits")
-        )
-
-        excl = np.zeros(n, dtype=np.float64)
-        upper_ratio = np.zeros(n, dtype=np.float64)
-        digit_ratio = np.zeros(n, dtype=np.float64)
-        punct_ratio = np.zeros(n, dtype=np.float64)
-        lex_div = np.zeros(n, dtype=np.float64)
-        avg_wlen = np.zeros(n, dtype=np.float64)
-        money = np.zeros(n, dtype=np.float64)
-        email = np.zeros(n, dtype=np.float64)
-        phone = np.zeros(n, dtype=np.float64)
-        url = np.zeros(n, dtype=np.float64)
-        reply_cue = np.zeros(n, dtype=np.float64)
-        short_hrs = np.zeros(n, dtype=np.float64)
-        daily_pay = np.zeros(n, dtype=np.float64)
-
-        for i, txt in enumerate(raw_all):
-            total_len = max(1, len(txt))
-            excl[i] = txt.count("!")
-            digits = sum(ch.isdigit() for ch in txt)
-            punct = sum(ch in "!?*$/@#%&" for ch in txt)
-            digit_ratio[i] = digits / total_len
-            punct_ratio[i] = punct / total_len
-
-            words = txt.split()
-            if words:
-                lex_div[i] = len({w.lower() for w in words}) / len(words)
-                avg_wlen[i] = sum(len(w) for w in words) / len(words)
-
-            alpha_words = ALPHA_WORD_RE.findall(txt)
-            if alpha_words:
-                upper_ratio[i] = len(CAPS_WORD_RE.findall(txt)) / len(alpha_words)
-
-            money[i] = len(MONEY_RE.findall(txt))
-            email[i] = len(EMSCAD_EMAIL_RE.findall(txt)) + len(REAL_EMAIL_RE.findall(txt))
-            phone[i] = len(EMSCAD_PHONE_RE.findall(txt)) + len(REAL_PHONE_RE.findall(txt))
-            url[i] = len(EMSCAD_URL_RE.findall(txt)) + len(REAL_URL_RE.findall(txt))
-            reply_cue[i] = 1.0 if REPLY_APPLY_RE.search(txt) else 0.0
-            short_hrs[i] = 1.0 if SHORT_HOURS_RE.search(txt) else 0.0
-            daily_pay[i] = 1.0 if DAILY_PAY_RE.search(txt) else 0.0
-
-        return np.column_stack(
-            [
-                np.log1p(excl),
-                upper_ratio,
-                digit_ratio,
-                punct_ratio,
-                lex_div,
-                avg_wlen,
-                np.log1p(money),
-                np.log1p(email),
-                np.log1p(phone),
-                np.log1p(url),
-                reply_cue,
-                short_hrs,
-                daily_pay,
-            ]
-        )
-
-
 class StructuredFeatureExtractor(BaseEstimator, TransformerMixin):
-    """Full metadata + field presence + length + style features for web-portal listings."""
+    """Extract binary flags, missingness indicators, and text-style signals."""
 
     FEATURE_NAMES: list[str] = [
         "telecommuting",
@@ -280,7 +186,12 @@ class StructuredFeatureExtractor(BaseEstimator, TransformerMixin):
         "log_requirements_len",
         "log_benefits_len",
         "log_total_words",
-        *TextStyleExtractor.FEATURE_NAMES,
+        "log_exclamation_count",
+        "upper_word_ratio",
+        "log_money_mentions",
+        "log_email_mentions",
+        "log_phone_mentions",
+        "log_url_mentions",
     ]
 
     def fit(self, X: pd.DataFrame, y=None):
@@ -291,6 +202,7 @@ class StructuredFeatureExtractor(BaseEstimator, TransformerMixin):
 
     def transform(self, X: pd.DataFrame) -> np.ndarray:
         df = ensure_input_frame(X)
+        n = len(df)
         cols: list[np.ndarray] = []
 
         for col in BINARY_COLUMNS:
@@ -315,14 +227,45 @@ class StructuredFeatureExtractor(BaseEstimator, TransformerMixin):
             cols.append(np.log1p(s.str.len().to_numpy(dtype=np.float64)))
 
         raw_all = raw_title + " " + raw_profile + " " + raw_desc + " " + raw_req + " " + raw_ben
-        word_counts = np.array([len(txt.split()) for txt in raw_all], dtype=np.float64)
-        cols.append(np.log1p(word_counts))
 
-        style_mat = TextStyleExtractor().transform(df)
-        return np.column_stack([*cols, style_mat])
+        word_counts = np.zeros(n, dtype=np.float64)
+        excl_counts = np.zeros(n, dtype=np.float64)
+        upper_ratios = np.zeros(n, dtype=np.float64)
+        money_counts = np.zeros(n, dtype=np.float64)
+        email_counts = np.zeros(n, dtype=np.float64)
+        phone_counts = np.zeros(n, dtype=np.float64)
+        url_counts = np.zeros(n, dtype=np.float64)
+
+        for i, txt in enumerate(raw_all):
+            word_counts[i] = len(txt.split())
+            excl_counts[i] = txt.count("!")
+            alpha_words = ALPHA_WORD_RE.findall(txt)
+            if alpha_words:
+                caps = CAPS_WORD_RE.findall(txt)
+                upper_ratios[i] = len(caps) / len(alpha_words)
+            money_counts[i] = len(MONEY_RE.findall(txt))
+            email_counts[i] = len(EMSCAD_EMAIL_RE.findall(txt)) + len(REAL_EMAIL_RE.findall(txt))
+            phone_counts[i] = len(EMSCAD_PHONE_RE.findall(txt)) + len(REAL_PHONE_RE.findall(txt))
+            url_counts[i] = len(EMSCAD_URL_RE.findall(txt)) + len(REAL_URL_RE.findall(txt))
+
+        cols.extend(
+            [
+                np.log1p(word_counts),
+                np.log1p(excl_counts),
+                upper_ratios,
+                np.log1p(money_counts),
+                np.log1p(email_counts),
+                np.log1p(phone_counts),
+                np.log1p(url_counts),
+            ]
+        )
+
+        return np.column_stack(cols)
 
 
 class CategoricalSelector(BaseEstimator, TransformerMixin):
+    """Select and fill categorical columns consistently for OneHotEncoder."""
+
     def __init__(self, columns: Iterable[str] | None = None):
         self.columns = tuple(columns) if columns is not None else tuple(CATEGORICAL_COLUMNS)
 
@@ -338,174 +281,104 @@ class CategoricalSelector(BaseEstimator, TransformerMixin):
         return out
 
 
-def _make_text_branches(
-    max_body_words: int = 16000,
-    max_body_chars: int = 8000,
-    max_title_words: int = 3500,
-    max_title_chars: int = 2500,
-) -> list[tuple[str, Pipeline]]:
-    return [
-        (
-            "body_tfidf",
-            Pipeline(
-                [
-                    (
-                        "combine",
-                        TextCombiner(
-                            columns=("company_profile", "description", "requirements", "benefits"),
-                            weight_title=1,
-                        ),
-                    ),
-                    (
-                        "tfidf",
-                        TfidfVectorizer(
-                            ngram_range=(1, 2),
-                            min_df=3,
-                            max_df=0.95,
-                            max_features=max_body_words,
-                            sublinear_tf=True,
-                            strip_accents="unicode",
-                        ),
-                    ),
-                ]
-            ),
-        ),
-        (
-            "body_char",
-            Pipeline(
-                [
-                    (
-                        "combine",
-                        TextCombiner(
-                            columns=("company_profile", "description", "requirements", "benefits"),
-                            weight_title=1,
-                        ),
-                    ),
-                    (
-                        "tfidf",
-                        TfidfVectorizer(
-                            analyzer="char_wb",
-                            ngram_range=(3, 4),
-                            min_df=10,
-                            max_df=0.95,
-                            max_features=max_body_chars,
-                            sublinear_tf=True,
-                            strip_accents="unicode",
-                        ),
-                    ),
-                ]
-            ),
-        ),
-        (
-            "title_tfidf",
-            Pipeline(
-                [
-                    ("title", SingleTextNormalizer(column="title")),
-                    (
-                        "tfidf",
-                        TfidfVectorizer(
-                            ngram_range=(1, 2),
-                            min_df=3,
-                            max_df=0.95,
-                            max_features=max_title_words,
-                            sublinear_tf=True,
-                            strip_accents="unicode",
-                        ),
-                    ),
-                ]
-            ),
-        ),
-        (
-            "title_char",
-            Pipeline(
-                [
-                    ("title", SingleTextNormalizer(column="title")),
-                    (
-                        "tfidf",
-                        TfidfVectorizer(
-                            analyzer="char_wb",
-                            ngram_range=(3, 4),
-                            min_df=6,
-                            max_df=0.95,
-                            max_features=max_title_chars,
-                            sublinear_tf=True,
-                            strip_accents="unicode",
-                        ),
-                    ),
-                ]
-            ),
-        ),
-    ]
+def build_preprocessor(
+    max_body_features: int = 15000,
+    max_title_features: int = 3000,
+) -> ColumnTransformer:
+    """Create the multimodal FeatureUnion preprocessor."""
+    from sklearn.pipeline import FeatureUnion
 
-
-def build_preprocessor() -> FeatureUnion:
-    """Full multimodal FeatureUnion (word TF-IDF + char TF-IDF + metadata/style + categories)."""
-    branches = _make_text_branches()
-    branches.extend(
+    body_text_pipe = Pipeline(
         [
             (
-                "structured",
-                Pipeline(
-                    [
-                        ("extract", StructuredFeatureExtractor()),
-                        ("scale", StandardScaler()),
-                    ]
+                "combine",
+                TextCombiner(
+                    columns=("company_profile", "description", "requirements", "benefits"),
+                    weight_title=1,
                 ),
             ),
             (
-                "cat",
-                Pipeline(
-                    [
-                        ("select", CategoricalSelector(columns=CATEGORICAL_COLUMNS)),
-                        (
-                            "onehot",
-                            OneHotEncoder(
-                                handle_unknown="ignore",
-                                min_frequency=8,
-                                sparse_output=True,
-                            ),
-                        ),
-                    ]
+                "tfidf",
+                TfidfVectorizer(
+                    ngram_range=(1, 2),
+                    min_df=3,
+                    max_df=0.95,
+                    max_features=max_body_features,
+                    sublinear_tf=True,
+                    strip_accents="unicode",
                 ),
             ),
         ]
     )
-    return FeatureUnion(branches)
 
-
-def build_text_only_preprocessor() -> FeatureUnion:
-    """Portal-independent preprocessor for short posters, flyers, and cropped screenshots."""
-    branches = _make_text_branches()
-    branches.append(
-        (
-            "style",
-            Pipeline(
-                [
-                    ("extract", TextStyleExtractor()),
-                    ("scale", StandardScaler()),
-                ]
+    title_text_pipe = Pipeline(
+        [
+            ("title", SingleTextNormalizer(column="title")),
+            (
+                "tfidf",
+                TfidfVectorizer(
+                    ngram_range=(1, 2),
+                    min_df=3,
+                    max_df=0.95,
+                    max_features=max_title_features,
+                    sublinear_tf=True,
+                    strip_accents="unicode",
+                ),
             ),
-        )
+        ]
     )
-    return FeatureUnion(branches)
+
+    structured_pipe = Pipeline(
+        [
+            ("extract", StructuredFeatureExtractor()),
+            ("scale", StandardScaler()),
+        ]
+    )
+
+    categorical_pipe = Pipeline(
+        [
+            ("select", CategoricalSelector(columns=CATEGORICAL_COLUMNS)),
+            (
+                "onehot",
+                OneHotEncoder(
+                    handle_unknown="ignore",
+                    min_frequency=10,
+                    sparse_output=True,
+                ),
+            ),
+        ]
+    )
+
+    return FeatureUnion(
+        [
+            ("body_tfidf", body_text_pipe),
+            ("title_tfidf", title_text_pipe),
+            ("structured", structured_pipe),
+            ("cat", categorical_pipe),
+        ]
+    )
 
 
 def extract_feature_names(preprocessor) -> list[str]:
+    """Extract readable prefixed feature names from the fitted FeatureUnion."""
     names: list[str] = []
     for branch_name, pipe in preprocessor.transformer_list:
-        if branch_name in ("body_tfidf", "body_char", "title_tfidf", "title_char"):
+        if branch_name == "body_tfidf":
             feats = pipe.named_steps["tfidf"].get_feature_names_out()
-            names.extend([f"{branch_name}__{f}" for f in feats])
-        elif branch_name in ("structured", "style"):
+            names.extend([f"body_tfidf__{f}" for f in feats])
+        elif branch_name == "title_tfidf":
+            feats = pipe.named_steps["tfidf"].get_feature_names_out()
+            names.extend([f"title_tfidf__{f}" for f in feats])
+        elif branch_name == "structured":
             feats = pipe.named_steps["extract"].get_feature_names_out()
-            names.extend([f"{branch_name}__{f}" for f in feats])
+            names.extend([f"structured__{f}" for f in feats])
         elif branch_name == "cat":
             feats = pipe.named_steps["onehot"].get_feature_names_out()
             names.extend([f"cat__{f}" for f in feats])
     return names
 
 
-# General modern scam safety rules (separate from the ML probability score).
+# Real-world rule-based safety advisories (shown separately from the ML score!).
 SAFETY_RULES: list[tuple[str, re.Pattern[str], str]] = [
     (
         "Upfront payment / fee request",
@@ -516,12 +389,12 @@ SAFETY_RULES: list[tuple[str, re.Pattern[str], str]] = [
         "Legitimate employers do not ask candidates to pay fees, wire money, or buy gift cards.",
     ),
     (
-        "Messaging-app or cold-SMS hiring",
+        "Messaging-app-only interview",
         re.compile(
-            r"\b(whatsapp|telegram|signal\s+app|text\s+only\s+interview|chat\s+interview|google\s+hangouts?|reply\s+[\"']?(?:yes|interested|info)\b|text\s+[\"']?(?:yes|interested)\b|unknown\s+sender|report\s+spam)\b",
+            r"\b(whatsapp|telegram|signal\s+app|text\s+only\s+interview|chat\s+interview|google\s+hangouts?)\b",
             re.IGNORECASE,
         ),
-        "Scammers commonly recruit via unsolicited SMS or move interviews to chat apps.",
+        "Scammers frequently move interviews off email/ATS platforms onto chat apps.",
     ),
     (
         "Personal email domain",
@@ -548,25 +421,18 @@ SAFETY_RULES: list[tuple[str, re.Pattern[str], str]] = [
         "Commonly associated with fake-check or reshipping scams.",
     ),
     (
-        "Unrealistic daily pay / ultra-short hours",
+        "Unrealistic guaranteed earnings",
         re.compile(
-            r"\b(earn\s+[$£€]?\s?\d{2,4}\s*(?:a|per)\s*(?:day|week)|[$£€]?\s?\d{2,4}\s*[-–to]+\s*[$£€]?\s?\d{2,4}\s*(?:usd|cad|eur|gbp|inr|aud)?\s*(?:extra\s+)?(?:per\s*day|a\s*day|/day|daily)|\d+\s*[-–to]+\s*\d+\s*(?:hours?|hrs?)\s*(?:per\s*day|a\s*day|daily)|30\s*min(?:ute)?s?\s*(?:a|per)\s*day|guaranteed\s+income|time\s+freedom|done\s+at\s+home\s+anytime|easy\s+money|get\s+paid\s+daily|simple\s+daily\s+tasks?|rate\s+apps\s+for\s+cash)\b",
+            r"\b(earn\s+\$?\d{3,}\s*(?:a|per)\s*(?:day|week)|guaranteed\s+income|no\s+experience\s+needed.*\$?\d{3,}|easy\s+money|get\s+paid\s+daily)\b",
             re.IGNORECASE,
         ),
-        "Promises high daily pay for very short remote hours — a common task-scam signature.",
-    ),
-]
-
-INFO_RULES: list[tuple[str, re.Pattern[str], str]] = [
-    (
-        "QR code application link",
-        re.compile(r"\bqr\s*code\b", re.IGNORECASE),
-        "Legitimate retail posters often use QR codes. Confirm the destination URL belongs to the official company domain before entering personal details.",
+        "Promises unusually high or guaranteed pay with minimal requirements.",
     ),
 ]
 
 
 def run_safety_checks(posting: dict) -> list[dict]:
+    """Run transparent rule-based checks for modern scam patterns absent in EMSCAD."""
     combined = " ".join(str(posting.get(c, "") or "") for c in TEXT_COLUMNS)
     hits: list[dict] = []
     for label, pattern, advice in SAFETY_RULES:
@@ -574,12 +440,3 @@ def run_safety_checks(posting: dict) -> list[dict]:
         if matches:
             hits.append({"rule": label, "matches": matches[:5], "advice": advice})
     return hits
-
-
-def run_info_notes(posting: dict) -> list[dict]:
-    combined = " ".join(str(posting.get(c, "") or "") for c in TEXT_COLUMNS)
-    notes: list[dict] = []
-    for label, pattern, advice in INFO_RULES:
-        if pattern.search(combined):
-            notes.append({"rule": label, "advice": advice})
-    return notes

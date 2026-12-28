@@ -1,4 +1,8 @@
-"""Extract text from uploaded job postings (TXT, PDF, DOCX, PNG/JPG) and auto-parse fields."""
+"""Extract text from uploaded job postings (TXT, PDF, DOCX, PNG/JPG) and auto-parse fields.
+
+Allows users to paste a single raw job posting or upload a document/screenshot instead of
+manually filling out 15 separate metadata fields.
+"""
 
 from __future__ import annotations
 
@@ -7,6 +11,7 @@ import re
 from functools import lru_cache
 from typing import Any
 
+# Section heading patterns used to split unstructured job ad text into EMSCAD fields
 SECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "company_profile",
@@ -25,7 +30,7 @@ SECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "requirements",
         re.compile(
-            r"^\s*(?:requirements|qualifications?(?:\s+and\s+skills)?|skills(?:\s+and\s+experience)?|what\s+we(?:'re|\s+are)\s+looking\s+for|must\s+have|eligibility|who\s+you\s+are|education(?:\s+and\s+experience)?)\s*:?\s*$",
+            r"^\s*(?:requirements|qualifications(?:\s+and\s+skills)?|skills(?:\s+and\s+experience)?|what\s+we(?:'re|\s+are)\s+looking\s+for|must\s+have|eligibility|who\s+you\s+are|education(?:\s+and\s+experience)?)\s*:?\s*$",
             re.IGNORECASE,
         ),
     ),
@@ -54,59 +59,21 @@ INLINE_LABEL_PATTERNS: dict[str, re.Pattern[str]] = {
 }
 
 SALARY_TEXT_RE = re.compile(
-    r"((?:[$£€]\s?[\d,]+(?:\.\d+)?\s*k?(?:\s*[-–to]+\s*[$£€]?\s?[\d,]+(?:\.\d+)?\s*k?)?)"
-    r"|(?:\b\d[\d,]*(?:\.\d+)?\s*[-–to]+\s*\d[\d,]*(?:\.\d+)?\s*(?:usd|cad|eur|gbp|inr|aud)\s*(?:per\s+(?:day|hour|week|month|year)|/\s*(?:day|hr|wk|mo))?))",
+    r"((?:[$£€]\s?[\d,]+(?:\.\d+)?\s*(?:k)?\s*(?:[-–to]+\s*[$£€]?\s?[\d,]+(?:\.\d+)?\s*(?:k)?)?))",
     re.IGNORECASE,
 )
-
-# Phone/SMS UI chrome and generic banner lines to skip when selecting the job title.
-NON_TITLE_LINE_RE = re.compile(
-    r"^(?:"
-    r"[\+\d\s\(\)\-\.]{7,}|"  # standalone phone numbers
-    r"(?:text\s*message|sms|imessage|whatsapp|telegram)[\s\-•·]*(?:sms)?|"
-    r"(?:yesterday|today|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b.*|"
-    r"report\s*spam|"
-    r"if\s+you\s+did\s+not\s+expect.*|"
-    r"(?:we\s*are\s*)?hiring[!.]*|"
-    r"we\s*are|"
-    r"ire|"
-    r"join\s+our\s+(?:professional\s+)?team[!.]*|"
-    r"apply\s+now[!.]*|"
-    r"scan\s+the\s+qr.*|"
-    r"salary\s*:.*|"
-    r"working\s+hours?\s*:.*"
-    r")$",
-    re.IGNORECASE,
-)
-
-PURE_ALPHA_RE = re.compile(r"^[A-Za-z]{6,}$")
-PUNCT_SPACE_RE = re.compile(r"([,;:])(?=[A-Za-z0-9\"])")
-DIGIT_ALPHA_RE = re.compile(r"(\d)([A-Za-z]{2,})")
-ALPHA_DIGIT_RE = re.compile(r"([A-Za-z]{2,})(\d)")
-CAMEL_SPLIT_RE = re.compile(r"([a-z])([A-Z])")
-TOKEN_SPLIT_RE = re.compile(r"(\s+|[^\w@#.\-/+]+)")
-SKIP_TOKEN_RE = re.compile(r"(?:https?://|www\.|@|#[A-Z]+_[a-f0-9]+#)", re.IGNORECASE)
 
 
 @lru_cache(maxsize=1)
 def _get_ocr_engine():
+    """Lazily initialize RapidOCR once per process (if installed)."""
     from rapidocr_onnxruntime import RapidOCR
 
     return RapidOCR()
 
 
-@lru_cache(maxsize=1)
-def _get_word_splitter():
-    try:
-        import wordninja
-
-        vocab = set(wordninja.DEFAULT_LANGUAGE_MODEL._wordcost.keys())
-        return wordninja, vocab
-    except Exception:
-        return None, set()
-
-
 def ocr_available() -> bool:
+    """Return True if RapidOCR is importable."""
     try:
         import rapidocr_onnxruntime  # noqa: F401
 
@@ -115,85 +82,11 @@ def ocr_available() -> bool:
         return False
 
 
-def _restore_ocr_spaces(line: str) -> str:
-    """Restore missing spaces in glued OCR lines while leaving real words and URLs intact."""
-    wordninja, vocab = _get_word_splitter()
-    if wordninja is None:
-        return line
-
-    # Check whether this line looks OCR-glued (very few spaces or CamelCase joins)
-    alpha_len = sum(ch.isalpha() for ch in line)
-    space_cnt = line.count(" ")
-    looks_glued_line = alpha_len >= 12 and (space_cnt == 0 or space_cnt / max(1, len(line)) < 0.08)
-
-    # First gently insert spaces after punctuation and digit/word boundaries (except URLs/emails/ordinals like 12th)
-    def _clean_piece(tok: str) -> str:
-        if not tok or tok.isspace() or SKIP_TOKEN_RE.search(tok):
-            return tok
-        # Preserve ordinals like 12th, 1st, 2nd, 3rd
-        if re.fullmatch(r"\d+(?:st|nd|rd|th)", tok, re.IGNORECASE):
-            return tok
-        # Fix common OCR l->I mistake at start of word (e.g., "lnterested" -> "Interested")
-        if re.match(r"^l[a-z]{5,}", tok) and tok.lower() not in vocab:
-            cand = "I" + tok[1:]
-            if cand.lower() in vocab:
-                tok = cand
-        # Handle glued number+letters like "100-500CADperday" or "12thPass"
-        if any(ch.isdigit() for ch in tok) and any(ch.isalpha() for ch in tok):
-            # Split around digit chunks carefully, preserving 12th/1st/2nd/3rd
-            parts = re.findall(r"\d+(?:st|nd|rd|th)?|[A-Za-z]+|[^A-Za-z\d]+", tok)
-            rebuilt = []
-            for p in parts:
-                if PURE_ALPHA_RE.match(p) and p.lower() not in vocab:
-                    rebuilt.append(" ".join(wordninja.split(p)))
-                else:
-                    rebuilt.append(p)
-            joined = " ".join(rebuilt)
-            joined = re.sub(r"\s*-\s*", "-", joined)
-            joined = re.sub(r"\s*:\s*", ": ", joined)
-            return joined
-
-        # Pure alphabetic tokens: split only CamelCase joins or long unknown glued strings (>= 11 chars)
-        if PURE_ALPHA_RE.match(tok):
-            low = tok.lower()
-            has_camel = bool(CAMEL_SPLIT_RE.search(tok))
-            if has_camel and (looks_glued_line or len(tok) >= 8):
-                split_parts = wordninja.split(tok)
-                if len(split_parts) > 1 and not all(len(p) == 1 for p in split_parts):
-                    return " ".join(split_parts)
-            elif low not in vocab and len(tok) >= 11:
-                split_parts = wordninja.split(tok)
-                if len(split_parts) > 1 and not all(len(p) == 1 for p in split_parts):
-                    return " ".join(split_parts)
-        return tok
-
-    # Preserve email/URL/phone tokens whole before spacing punctuation and quotes
-    if not SKIP_TOKEN_RE.search(line):
-        protected = PUNCT_SPACE_RE.sub(r"\1 ", line)
-        protected = re.sub(r'([A-Za-z])"([A-Za-z])', r'\1 "\2', protected)
-        protected = re.sub(r'([A-Za-z])"([A-Za-z])', r'\1" \2', protected)
-    else:
-        protected = line
-    tokens = TOKEN_SPLIT_RE.split(protected)
-    out = "".join(_clean_piece(t) for t in tokens)
-    out = re.sub(r"[ \t]{2,}", " ", out).strip()
-    return out
-
-
-def _preprocess_image_for_ocr(img_rgb):
-    """Upscale smaller screenshots gently for sharper OCR word boundaries."""
-    import cv2
-
-    h, w = img_rgb.shape[:2]
-    longest = max(h, w)
-    if longest < 1100:
-        scale = min(2.0, 1280.0 / max(1, longest))
-        img_rgb = cv2.resize(img_rgb, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-    return img_rgb
-
-
 def extract_text_from_upload(file_bytes: bytes, filename: str) -> tuple[str, str]:
-    """Extract plain text from TXT, MD, PDF, DOCX, or image (PNG/JPG/WEBP) bytes."""
+    """Extract plain text from TXT, MD, PDF, DOCX, or image (PNG/JPG/WEBP) bytes.
+
+    Returns ``(extracted_text, extraction_method)``.
+    """
     ext = (filename.rsplit(".", 1)[-1] if "." in filename else "").lower()
 
     if ext in ("txt", "md", "text", "log"):
@@ -241,18 +134,18 @@ def extract_text_from_upload(file_bytes: bytes, filename: str) -> tuple[str, str
                 "Paste the text or upload a .txt / .pdf / .docx file instead."
             )
         img = Image.open(io.BytesIO(file_bytes)).convert("RGB")
-        arr = _preprocess_image_for_ocr(np.asarray(img))
+        arr = np.asarray(img)
         engine = _get_ocr_engine()
         result, _ = engine(arr)
         if not result:
             raise ValueError("No text could be detected in this image. Try a clearer screenshot.")
-        lines_raw = sorted(
+        # Sort roughly top-to-bottom, left-to-right by bounding box
+        lines = sorted(
             ((item[0][0][1], item[0][0][0], item[1]) for item in result if len(item) >= 2 and item[1].strip()),
             key=lambda t: (round(t[0] / 12) * 12, t[1]),
         )
-        cleaned_lines = [_restore_ocr_spaces(ln[2].strip()) for ln in lines_raw]
-        text = "\n".join(ln for ln in cleaned_lines if ln).strip()
-        return text, f"Image OCR (RapidOCR + word-spacing cleanup, {len(cleaned_lines)} lines)"
+        text = "\n".join(line[2].strip() for line in lines).strip()
+        return text, f"Image OCR (RapidOCR, {len(lines)} lines detected)"
 
     raise ValueError(f"Unsupported file format '.{ext}'. Use TXT, PDF, DOCX, PNG, or JPG.")
 
@@ -305,7 +198,7 @@ def _infer_telecommuting(text_lower: str) -> int:
     return int(
         bool(
             re.search(
-                r"\b(remote|work\s+from\s+home|wfh|telecommut\w*|fully\s+remote|work\s+remotely|home[\s-]based|done\s+at\s+home)\b",
+                r"\b(remote|work\s+from\s+home|wfh|telecommut\w*|fully\s+remote|work\s+remotely|home[\s-]based)\b",
                 text_lower,
             )
         )
@@ -313,10 +206,11 @@ def _infer_telecommuting(text_lower: str) -> int:
 
 
 def _match_inline_section(line: str) -> tuple[str, str] | None:
+    """Detect inline section headers like 'Requirements: Bachelor degree...'."""
     for field, pat in (
         ("company_profile", re.compile(r"^\s*(?:about\s+(?:us|the\s+company)|company\s+profile)\s*[:\-]\s*(.+)$", re.IGNORECASE)),
         ("description", re.compile(r"^\s*(?:job\s+description|description|overview|responsibilities)\s*[:\-]\s*(.+)$", re.IGNORECASE)),
-        ("requirements", re.compile(r"^\s*(?:requirements|qualifications?|skills|eligibility)\s*[:\-]\s*(.+)$", re.IGNORECASE)),
+        ("requirements", re.compile(r"^\s*(?:requirements|qualifications|skills)\s*[:\-]\s*(.+)$", re.IGNORECASE)),
         ("benefits", re.compile(r"^\s*(?:benefits|perks|what\s+we\s+offer)\s*[:\-]\s*(.+)$", re.IGNORECASE)),
     ):
         m = pat.match(line)
@@ -326,7 +220,10 @@ def _match_inline_section(line: str) -> tuple[str, str] | None:
 
 
 def parse_raw_job_posting(raw_text: str) -> tuple[dict[str, Any], list[str]]:
-    """Parse a raw pasted/OCR'd job posting into EMSCAD-compatible fields."""
+    """Parse a raw pasted/OCR'd job posting into structured EMSCAD-compatible fields.
+
+    Returns ``(posting_dict, detected_notes)``.
+    """
     posting: dict[str, Any] = {
         "title": "",
         "location": "",
@@ -365,6 +262,7 @@ def parse_raw_job_posting(raw_text: str) -> tuple[dict[str, Any], list[str]]:
         if not line:
             continue
 
+        # 1. Explicit inline metadata label (e.g. "Location: US, CA, San Francisco")
         matched_meta = False
         for field, pat in INLINE_LABEL_PATTERNS.items():
             m = pat.match(line)
@@ -379,6 +277,7 @@ def parse_raw_job_posting(raw_text: str) -> tuple[dict[str, Any], list[str]]:
         if matched_meta:
             continue
 
+        # 2. Explicit inline section label (e.g. "Requirements: 2+ years Python...")
         inline_sec = _match_inline_section(line)
         if inline_sec is not None:
             sec_name, rest = inline_sec
@@ -386,6 +285,7 @@ def parse_raw_job_posting(raw_text: str) -> tuple[dict[str, Any], list[str]]:
             section_buffers[sec_name].append(rest)
             continue
 
+        # 3. Standalone section heading (e.g. "Requirements", "Benefits:")
         matched_heading = False
         for sec_name, pat in SECTION_PATTERNS:
             if pat.match(line):
@@ -395,8 +295,8 @@ def parse_raw_job_posting(raw_text: str) -> tuple[dict[str, Any], list[str]]:
         if matched_heading:
             continue
 
-        # Skip phone numbers, SMS UI chrome, and generic "WE ARE HIRING" banners for the title
-        if not title_assigned and 3 <= len(line) <= 110 and not NON_TITLE_LINE_RE.match(line):
+        # 4. First short standalone line becomes the title if no explicit "Title:" label existed
+        if not title_assigned and len(line) <= 110:
             posting["title"] = line
             title_assigned = True
             continue
@@ -406,12 +306,15 @@ def parse_raw_job_posting(raw_text: str) -> tuple[dict[str, Any], list[str]]:
     for sec_name, buf in section_buffers.items():
         posting[sec_name] = "\n".join(buf).strip()
 
+    # Fallback: if everything landed in title (tiny 1-line ad), mirror it to description
     if posting["title"] and not any(
         posting[c] for c in ("company_profile", "description", "requirements", "benefits")
     ):
         posting["description"] = posting["title"]
 
     text_lower = text.lower()
+
+    # Heuristic metadata inference when not explicitly labeled
     if not posting["employment_type"]:
         posting["employment_type"] = _infer_employment_type(text_lower)
     if not posting["required_experience"]:
@@ -425,6 +328,7 @@ def parse_raw_job_posting(raw_text: str) -> tuple[dict[str, Any], list[str]]:
         if sm:
             posting["salary_range"] = sm.group(1).strip()
 
+    # Build human-readable summary notes of what was auto-detected
     if posting["title"]:
         notes.append(f"Title: **{posting['title'][:60]}**")
     detected_sections = [
@@ -456,18 +360,3 @@ def parse_raw_job_posting(raw_text: str) -> tuple[dict[str, Any], list[str]]:
         notes.append("Auto-detected: " + " | ".join(meta_bits))
 
     return posting, notes
-
-
-def has_portal_metadata(posting: dict[str, Any], raw_text: str = "") -> bool:
-    """Estimate whether portal-level metadata is actually observed (vs missing from a photo/flyer)."""
-    word_count = len((raw_text or " ".join(str(posting.get(c, "")) for c in ("title", "company_profile", "description", "requirements", "benefits"))).split())
-    has_structured = bool(
-        posting.get("has_company_logo")
-        or posting.get("has_questions")
-        or str(posting.get("company_profile", "")).strip()
-        or str(posting.get("industry", "")).strip()
-        or str(posting.get("function", "")).strip()
-        or str(posting.get("department", "")).strip()
-        or str(posting.get("location", "")).strip()
-    )
-    return has_structured and word_count >= 55
