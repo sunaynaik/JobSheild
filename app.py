@@ -24,8 +24,8 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.explain import compute_local_contributions, highlight_text_html
-from src.features import TEXT_COLUMNS, ensure_input_frame, run_safety_checks
-from src.parser import extract_text_from_upload, ocr_available, parse_raw_job_posting
+from src.features import TEXT_COLUMNS, ensure_input_frame, run_info_notes, run_safety_checks
+from src.parser import extract_text_from_upload, has_portal_metadata, ocr_available, parse_raw_job_posting
 
 MODELS_DIR = PROJECT_ROOT / "models"
 
@@ -137,6 +137,17 @@ def load_artifacts() -> dict[str, Any]:
         MODELS_DIR / "sample_postings.json",
         MODELS_DIR / "feature_names.json",
     ]
+    required = [
+        MODELS_DIR / "best_model.joblib",
+        MODELS_DIR / "logreg_model.joblib",
+        MODELS_DIR / "text_only_model.joblib",
+        MODELS_DIR / "metrics.json",
+        MODELS_DIR / "eda_stats.json",
+        MODELS_DIR / "dropdown_options.json",
+        MODELS_DIR / "sample_postings.json",
+        MODELS_DIR / "feature_names.json",
+        MODELS_DIR / "text_only_feature_names.json",
+    ]
     missing = [p.name for p in required if not p.exists()]
     if missing:
         raise FileNotFoundError(
@@ -145,6 +156,7 @@ def load_artifacts() -> dict[str, Any]:
 
     best_model = joblib.load(MODELS_DIR / "best_model.joblib")
     logreg_model = joblib.load(MODELS_DIR / "logreg_model.joblib")
+    text_only_model = joblib.load(MODELS_DIR / "text_only_model.joblib")
     with (MODELS_DIR / "metrics.json").open("r", encoding="utf-8") as f:
         metrics = json.load(f)
     with (MODELS_DIR / "eda_stats.json").open("r", encoding="utf-8") as f:
@@ -155,15 +167,19 @@ def load_artifacts() -> dict[str, Any]:
         samples = json.load(f)
     with (MODELS_DIR / "feature_names.json").open("r", encoding="utf-8") as f:
         feature_names = json.load(f)
+    with (MODELS_DIR / "text_only_feature_names.json").open("r", encoding="utf-8") as f:
+        text_only_feature_names = json.load(f)
 
     return {
         "best_model": best_model,
         "logreg_model": logreg_model,
+        "text_only_model": text_only_model,
         "metrics": metrics,
         "eda": eda,
         "options": options,
         "samples": samples,
         "feature_names": feature_names,
+        "text_only_feature_names": text_only_feature_names,
     }
 
 
@@ -315,31 +331,49 @@ def render_prediction_panel(
     threshold: float,
     feature_names: list[str],
     meta: dict[str, Any] | None = None,
+    routing_note: str = "",
 ) -> None:
-    """Render verdict card, risk gauge, safety alerts, SHAP/linear bars, and text highlights."""
+    """Render combined verdict (ML + safety rules), gauge, local attributions, and highlights."""
     st.subheader("Prediction & Explanation")
     has_content = any(str(posting.get(c, "")).strip() for c in TEXT_COLUMNS)
     if not has_content:
         st.info("Upload a screenshot / PDF / DOCX / TXT, paste a job ad, or click a demo button to analyze.")
         return
 
+    if routing_note:
+        st.info(routing_note)
+
     posting_df = ensure_input_frame(pd.DataFrame([posting]))
     prob = float(active_model.predict_proba(posting_df)[0, 1])
-    is_fraud = prob >= threshold
-    is_borderline = (not is_fraud) and (prob >= threshold * 0.65)
+    safety_hits = run_safety_checks(posting)
+    info_notes = run_info_notes(posting)
+    ml_fraud = prob >= threshold
+    ml_borderline = (not ml_fraud) and (prob >= threshold * 0.65)
+    n_rules = len(safety_hits)
 
-    if is_fraud:
+    # Honest hybrid decision: keep raw ML probability untouched on the gauge,
+    # while surfacing modern scam safety-rule hits in the overall verdict banner.
+    if ml_fraud:
         verdict_cls = "verdict-fraud"
         verdict_title = "High Scam Risk - Likely Fraudulent"
-        verdict_desc = f"Score ({prob*100:.1f}%) exceeds the active threshold ({threshold*100:.1f}%)."
-    elif is_borderline:
+        extra = f" Also triggered {n_rules} safety rule(s)." if n_rules else ""
+        verdict_desc = f"ML score ({prob*100:.1f}%) exceeds threshold ({threshold*100:.1f}%).{extra}"
+    elif n_rules >= 2:
+        verdict_cls = "verdict-fraud"
+        verdict_title = "High Scam Risk - Flagged by Modern Scam Rules"
+        verdict_desc = (
+            f"ML score is {prob*100:.1f}% (below {threshold*100:.1f}%), "
+            f"but {n_rules} independent modern scam rules fired below."
+        )
+    elif ml_borderline or n_rules == 1:
         verdict_cls = "verdict-review"
         verdict_title = "Borderline - Review Manually"
-        verdict_desc = f"Score ({prob*100:.1f}%) is close to the threshold ({threshold*100:.1f}%). Verify the employer independently."
+        reason = "ML score is close to threshold" if ml_borderline else "1 safety rule triggered"
+        verdict_desc = f"ML score: {prob*100:.1f}% ({reason}). Verify the employer independently."
     else:
         verdict_cls = "verdict-legit"
         verdict_title = "Low Scam Risk - Likely Legitimate"
-        verdict_desc = f"Score ({prob*100:.1f}%) is below the active threshold ({threshold*100:.1f}%)."
+        verdict_desc = f"ML score ({prob*100:.1f}%) is below threshold ({threshold*100:.1f}%) with 0 scam rule alerts."
 
     st.markdown(
         f'<div class="verdict-card {verdict_cls}">'
@@ -353,13 +387,12 @@ def render_prediction_panel(
         gt = meta.get("ground_truth", None)
         if gt is not None and str(posting.get("title", "")).strip() == str(meta.get("orig_title", "")).strip():
             gt_text = "Fraudulent" if gt == 1 else "Legitimate"
-            matched = int(is_fraud) == gt
+            matched = int(ml_fraud) == gt
             icon = "Matches ground truth" if matched else "Disagrees with ground truth"
             st.caption(f"**Held-out test ground truth:** `{gt_text}` - {icon}")
 
     st.plotly_chart(make_gauge(prob, threshold), width="stretch")
 
-    safety_hits = run_safety_checks(posting)
     if safety_hits:
         st.markdown("##### Rule-Based Modern Safety Advisories *(separate from ML score)*")
         for hit in safety_hits:
@@ -373,11 +406,14 @@ def render_prediction_panel(
                 unsafe_allow_html=True,
             )
 
+    for note in info_notes:
+        st.caption(f"**Note ({note['rule']}):** {note['advice']}")
+
     exp = compute_local_contributions(active_model, feature_names, posting_df, top_k=10)
     contrib_fig = make_contribution_chart(exp["risk_signals"], exp["trust_signals"])
     if contrib_fig.data:
         st.plotly_chart(contrib_fig, width="stretch")
-        st.caption(f"Model: **{active_model_name}** | Explanation method: `{exp['method']}`")
+        st.caption(f"Model: **{active_model_name}** | Explanation: `{exp['method']}`")
 
     st.markdown("##### Highlighted Phrases in This Posting")
     st.caption(
@@ -404,10 +440,53 @@ def render_prediction_panel(
         )
 
 
-def render_scanner_tab(artifacts: dict[str, Any], active_model, active_model_name: str, threshold: float) -> None:
+def render_scanner_tab(
+    artifacts: dict[str, Any],
+    selected_model_mode: str,
+    threshold_override: float | None,
+) -> None:
     samples = artifacts["samples"]
     options = artifacts["options"]
-    feature_names = artifacts["feature_names"]
+    metrics = artifacts["metrics"]
+    best_name = metrics["best_model"]
+    txt_meta = metrics["text_only_model"]
+    lr_thr = float(next(m["oof_best_threshold"] for m in metrics["models"] if m["model"] == "Logistic Regression"))
+
+    def _resolve_model(posting: dict[str, Any], raw_text: str = "", force_multimodal: bool = False):
+        if selected_model_mode == "Logistic Regression":
+            return artifacts["logreg_model"], "Logistic Regression", artifacts["feature_names"], float(threshold_override or lr_thr), ""
+        if selected_model_mode == "Text-Only Ensemble":
+            return (
+                artifacts["text_only_model"],
+                "Text-Only Ensemble",
+                artifacts["text_only_feature_names"],
+                float(threshold_override or txt_meta["oof_best_threshold"]),
+                "Using portal-independent **Text-Only Ensemble** (ignores missing logo/company form fields).",
+            )
+        if selected_model_mode == best_name or force_multimodal:
+            return (
+                artifacts["best_model"],
+                best_name,
+                artifacts["feature_names"],
+                float(threshold_override or metrics["best_threshold"]),
+                "",
+            )
+        # Auto mode: route posters/flyers/short screenshots without portal metadata to Text-Only Ensemble
+        if has_portal_metadata(posting, raw_text):
+            return (
+                artifacts["best_model"],
+                best_name,
+                artifacts["feature_names"],
+                float(threshold_override or metrics["best_threshold"]),
+                f"Auto-selected **{best_name}** (full text + portal metadata detected).",
+            )
+        return (
+            artifacts["text_only_model"],
+            "Text-Only Ensemble",
+            artifacts["text_only_feature_names"],
+            float(txt_meta["oof_best_threshold"]),
+            "Auto-selected **Text-Only Ensemble** (short poster/flyer or screenshot without web-portal metadata, so blank form fields are not penalized).",
+        )
 
     mode = st.radio(
         "How would you like to provide the job posting?",
@@ -550,13 +629,15 @@ def render_scanner_tab(artifacts: dict[str, Any], active_model, active_model_nam
                 )
 
         with right:
+            m_obj, m_name, m_fnames, m_thr, r_note = _resolve_model(posting, raw_text=raw_text)
             render_prediction_panel(
                 posting,
-                active_model,
-                active_model_name,
-                threshold,
-                feature_names,
+                m_obj,
+                m_name,
+                m_thr,
+                m_fnames,
                 meta=st.session_state.get("quick_meta"),
+                routing_note=r_note,
             )
         return
 
@@ -650,7 +731,8 @@ def render_scanner_tab(artifacts: dict[str, Any], active_model, active_model_nam
     }
 
     with right:
-        render_prediction_panel(posting, active_model, active_model_name, threshold, feature_names, meta=meta)
+        m_obj, m_name, m_fnames, m_thr, r_note = _resolve_model(posting, force_multimodal=(selected_model_mode == "Auto"))
+        render_prediction_panel(posting, m_obj, m_name, m_thr, m_fnames, meta=meta, routing_note=r_note)
 
 
 def render_batch_tab(artifacts: dict[str, Any], active_model, threshold: float) -> None:
@@ -767,9 +849,24 @@ def render_eval_tab(artifacts: dict[str, Any]) -> None:
     st.markdown("##### Model Comparison *(ranked by out-of-fold CV PR-AUC)*")
     st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
 
+    best_entry = metrics["models"][0]
+    if best_entry.get("weights"):
+        w_txt = ", ".join(f"**{k}**: {v:.2f}" for k, v in best_entry["weights"].items() if v > 0)
+        st.caption(f"Ensemble weights (tuned on out-of-fold CV PR-AUC): {w_txt}")
+
+    tm = metrics["text_only_model"]
+    tm_res = tm["test_metrics"]
+    st.info(
+        f"**Companion Text-Only Ensemble (for short posters, flyers, and cropped screenshots):** "
+        f"Test PR-AUC **{tm_res['pr_auc']:.4f}**, ROC-AUC **{tm_res['roc_auc']:.4f}**, "
+        f"F1 **{tm_res['f1']:.4f}** (P={tm_res['precision']:.3f}, R={tm_res['recall']:.3f}) "
+        f"at threshold **{tm['oof_best_threshold']:.2f}** using **{tm['feature_count']:,}** text + style features "
+        f"(zero portal-metadata dependency)."
+    )
+
     # Curves side by side
     c_pr, c_roc = st.columns(2)
-    palette = ["#2563eb", "#dc2626", "#059669", "#7c3aed"]
+    palette = ["#0f172a", "#15803d", "#2563eb", "#dc2626", "#ea580c", "#7c3aed"]
 
     with c_pr:
         fig_pr = go.Figure()
@@ -1035,23 +1132,31 @@ def main() -> None:
 
     with st.sidebar:
         st.markdown("### Controls")
-        model_choices = [best_name]
-        if best_name != "Logistic Regression":
-            model_choices.append("Logistic Regression")
-        selected_model_name = st.radio(
-            "Model",
+        model_choices = ["Auto", best_name, "Text-Only Ensemble", "Logistic Regression"]
+        # Deduplicate while preserving order
+        seen = set()
+        model_choices = [x for x in model_choices if not (x in seen or seen.add(x))]
+        selected_model_mode = st.radio(
+            "Model mode",
             options=model_choices,
             index=0,
-            help="Compare the selected CV winner against the Logistic Regression baseline.",
+            help="Auto uses the full multimodal ensemble for web listings and the Text-Only Ensemble for short posters/screenshots.",
         )
 
-        if selected_model_name == best_name:
-            active_model = artifacts["best_model"]
+        txt_meta = metrics["text_only_model"]
+        if selected_model_mode in ("Auto", best_name):
+            batch_model = artifacts["best_model"]
             default_thr = float(metrics["best_threshold"])
+            thr_label = best_name
+        elif selected_model_mode == "Text-Only Ensemble":
+            batch_model = artifacts["text_only_model"]
+            default_thr = float(txt_meta["oof_best_threshold"])
+            thr_label = "Text-Only Ensemble"
         else:
-            active_model = artifacts["logreg_model"]
+            batch_model = artifacts["logreg_model"]
             lr_row = next(m for m in metrics["models"] if m["model"] == "Logistic Regression")
             default_thr = float(lr_row["oof_best_threshold"])
+            thr_label = "Logistic Regression"
 
         threshold = st.slider(
             "Fraud alert threshold",
@@ -1059,13 +1164,13 @@ def main() -> None:
             max_value=0.95,
             value=default_thr,
             step=0.01,
-            key=f"thr_{selected_model_name}",
+            key=f"thr_{selected_model_mode}",
             help="Defaults to the out-of-fold F1-optimal threshold.",
         )
-        st.caption(f"Default OOF threshold for {selected_model_name}: **{default_thr:.2f}**")
+        st.caption(f"Default OOF threshold for {thr_label}: **{default_thr:.2f}**")
         st.divider()
         st.markdown("**Best Model Summary**")
-        st.write(f"- Model: **{best_name}**")
+        st.write(f"- Winner: **{best_name}**")
         st.write(f"- Test PR-AUC: **{best_row['test_pr_auc']:.4f}**")
         st.write(f"- Test ROC-AUC: **{best_row['test_roc_auc']:.4f}**")
         st.write(f"- Test F1 (tuned): **{best_row['test_tuned']['f1']:.4f}**")
@@ -1078,17 +1183,18 @@ def main() -> None:
 
     st.title("Fake Job Posting Detector")
     st.caption(
-        f"TF-IDF text + metadata classification on EMSCAD with local explanations and file upload support. "
-        f"Active model: **{selected_model_name}**"
+        f"Word + char TF-IDF + metadata ensemble with dedicated Text-Only mode for posters/screenshots, "
+        f"TreeSHAP explanations, and modern scam rules. Mode: **{selected_model_mode}**"
     )
 
     tab_scan, tab_batch, tab_eval, tab_eda = st.tabs(
         ["Scanner", "Batch CSV Scan", "Model Evaluation", "Dataset Insights"]
     )
     with tab_scan:
-        render_scanner_tab(artifacts, active_model, selected_model_name, threshold)
+        thr_override = None if selected_model_mode == "Auto" else threshold
+        render_scanner_tab(artifacts, selected_model_mode, thr_override)
     with tab_batch:
-        render_batch_tab(artifacts, active_model, threshold)
+        render_batch_tab(artifacts, batch_model, threshold)
     with tab_eval:
         render_eval_tab(artifacts)
     with tab_eda:
