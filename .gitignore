@@ -1,0 +1,15 @@
+# Python cache and virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+
+# Dataset (download with: python3 -m src.download_data)
+data/
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

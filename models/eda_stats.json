@@ -1,0 +1,277 @@
+{
+  "total_rows": 17599,
+  "fraud_count": 856,
+  "real_count": 16743,
+  "fraud_rate_pct": 4.86,
+  "missingness": [
+    {
+      "field": "company_profile",
+      "missing_real_pct": 16.1,
+      "missing_fraud_pct": 67.8,
+      "fraud_rate_when_missing_pct": 17.67,
+      "fraud_rate_when_present_pct": 1.93
+    },
+    {
+      "field": "requirements",
+      "missing_real_pct": 14.9,
+      "missing_fraud_pct": 17.6,
+      "fraud_rate_when_missing_pct": 5.7,
+      "fraud_rate_when_present_pct": 4.72
+    },
+    {
+      "field": "benefits",
+      "missing_real_pct": 40.4,
+      "missing_fraud_pct": 41.9,
+      "fraud_rate_when_missing_pct": 5.04,
+      "fraud_rate_when_present_pct": 4.74
+    },
+    {
+      "field": "salary_range",
+      "missing_real_pct": 84.4,
+      "missing_fraud_pct": 74.2,
+      "fraud_rate_when_missing_pct": 4.3,
+      "fraud_rate_when_present_pct": 7.82
+    },
+    {
+      "field": "department",
+      "missing_real_pct": 64.6,
+      "missing_fraud_pct": 61.2,
+      "fraud_rate_when_missing_pct": 4.62,
+      "fraud_rate_when_present_pct": 5.3
+    },
+    {
+      "field": "location",
+      "missing_real_pct": 1.9,
+      "missing_fraud_pct": 2.2,
+      "fraud_rate_when_missing_pct": 5.57,
+      "fraud_rate_when_present_pct": 4.85
+    },
+    {
+      "field": "employment_type",
+      "missing_real_pct": 19.1,
+      "missing_fraud_pct": 27.6,
+      "fraud_rate_when_missing_pct": 6.88,
+      "fraud_rate_when_present_pct": 4.38
+    },
+    {
+      "field": "required_experience",
+      "missing_real_pct": 39.0,
+      "missing_fraud_pct": 49.9,
+      "fraud_rate_when_missing_pct": 6.13,
+      "fraud_rate_when_present_pct": 4.03
+    },
+    {
+      "field": "required_education",
+      "missing_real_pct": 45.2,
+      "missing_fraud_pct": 51.9,
+      "fraud_rate_when_missing_pct": 5.54,
+      "fraud_rate_when_present_pct": 4.3
+    },
+    {
+      "field": "industry",
+      "missing_real_pct": 27.3,
+      "missing_fraud_pct": 31.5,
+      "fraud_rate_when_missing_pct": 5.58,
+      "fraud_rate_when_present_pct": 4.59
+    },
+    {
+      "field": "function",
+      "missing_real_pct": 36.0,
+      "missing_fraud_pct": 38.6,
+      "fraud_rate_when_missing_pct": 5.19,
+      "fraud_rate_when_present_pct": 4.68
+    }
+  ],
+  "binary_flags": [
+    {
+      "flag": "telecommuting",
+      "real_pct": 4.1,
+      "fraud_pct": 7.5,
+      "fraud_rate_if_1_pct": 8.49,
+      "fraud_rate_if_0_pct": 4.7
+    },
+    {
+      "flag": "has_company_logo",
+      "real_pct": 81.8,
+      "fraud_pct": 32.9,
+      "fraud_rate_if_1_pct": 2.02,
+      "fraud_rate_if_0_pct": 15.84
+    },
+    {
+      "flag": "has_questions",
+      "real_pct": 50.2,
+      "fraud_pct": 29.1,
+      "fraud_rate_if_1_pct": 2.88,
+      "fraud_rate_if_0_pct": 6.79
+    }
+  ],
+  "top_industries": [
+    {
+      "industry": "Oil & Energy",
+      "count": 286,
+      "fraud_count": 108,
+      "fraud_rate_pct": 37.76
+    },
+    {
+      "industry": "Accounting",
+      "count": 159,
+      "fraud_count": 57,
+      "fraud_rate_pct": 35.85
+    },
+    {
+      "industry": "Computer Networking",
+      "count": 43,
+      "fraud_count": 12,
+      "fraud_rate_pct": 27.91
+    },
+    {
+      "industry": "Leisure, Travel & Tourism",
+      "count": 72,
+      "fraud_count": 20,
+      "fraud_rate_pct": 27.78
+    },
+    {
+      "industry": "Hospitality",
+      "count": 88,
+      "fraud_count": 14,
+      "fraud_rate_pct": 15.91
+    },
+    {
+      "industry": "Real Estate",
+      "count": 166,
+      "fraud_count": 23,
+      "fraud_rate_pct": 13.86
+    },
+    {
+      "industry": "Health, Wellness and Fitness",
+      "count": 123,
+      "fraud_count": 15,
+      "fraud_rate_pct": 12.2
+    },
+    {
+      "industry": "Computer & Network Security",
+      "count": 48,
+      "fraud_count": 5,
+      "fraud_rate_pct": 10.42
+    },
+    {
+      "industry": "Hospital & Health Care",
+      "count": 483,
+      "fraud_count": 49,
+      "fraud_rate_pct": 10.14
+    },
+    {
+      "industry": "Telecommunications",
+      "count": 326,
+      "fraud_count": 26,
+      "fraud_rate_pct": 7.98
+    },
+    {
+      "industry": "Consumer Services",
+      "count": 348,
+      "fraud_count": 24,
+      "fraud_rate_pct": 6.9
+    },
+    {
+      "industry": "Entertainment",
+      "count": 73,
+      "fraud_count": 5,
+      "fraud_rate_pct": 6.85
+    }
+  ],
+  "top_countries": [
+    {
+      "country": "US",
+      "count": 10460,
+      "fraud_count": 721,
+      "fraud_rate_pct": 6.89
+    },
+    {
+      "country": "GB",
+      "count": 2329,
+      "fraud_count": 23,
+      "fraud_rate_pct": 0.99
+    },
+    {
+      "country": "GR",
+      "count": 938,
+      "fraud_count": 0,
+      "fraud_rate_pct": 0.0
+    },
+    {
+      "country": "CA",
+      "count": 450,
+      "fraud_count": 12,
+      "fraud_rate_pct": 2.67
+    },
+    {
+      "country": "DE",
+      "count": 382,
+      "fraud_count": 0,
+      "fraud_rate_pct": 0.0
+    },
+    {
+      "country": "UNKNOWN",
+      "count": 341,
+      "fraud_count": 19,
+      "fraud_rate_pct": 5.57
+    },
+    {
+      "country": "NZ",
+      "count": 330,
+      "fraud_count": 0,
+      "fraud_rate_pct": 0.0
+    },
+    {
+      "country": "IN",
+      "count": 273,
+      "fraud_count": 4,
+      "fraud_rate_pct": 1.47
+    },
+    {
+      "country": "AU",
+      "count": 213,
+      "fraud_count": 39,
+      "fraud_rate_pct": 18.31
+    },
+    {
+      "country": "PH",
+      "count": 132,
+      "fraud_count": 1,
+      "fraud_rate_pct": 0.76
+    },
+    {
+      "country": "NL",
+      "count": 126,
+      "fraud_count": 0,
+      "fraud_rate_pct": 0.0
+    },
+    {
+      "country": "BE",
+      "count": 117,
+      "fraud_count": 0,
+      "fraud_rate_pct": 0.0
+    }
+  ],
+  "contact_rates": [
+    {
+      "signal": "Contains email",
+      "real_pct": 6.8,
+      "fraud_pct": 20.1
+    },
+    {
+      "signal": "Contains phone",
+      "real_pct": 2.6,
+      "fraud_pct": 9.2
+    },
+    {
+      "signal": "Contains URL",
+      "real_pct": 31.6,
+      "fraud_pct": 31.0
+    }
+  ],
+  "median_desc_len_real": 1026,
+  "median_desc_len_fraud": 844,
+  "median_profile_len_real": 583,
+  "median_profile_len_fraud": 0
+}
